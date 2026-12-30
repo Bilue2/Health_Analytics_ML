@@ -1,0 +1,224 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import GridSearchCV, StratifiedKFold
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler, OrdinalEncoder
+import health
+
+seed = 123
+df = health.load()["health_indicators"]
+
+
+target_col = "highbp"
+
+numeric_cols = [
+    "bmi",
+    "physactivity",
+    "fruits",
+    "veggies",
+    "menthlth",
+    "age", 
+    "genhlth" # ordinal encoded variables
+]
+
+categorical_cols = [
+    "diabetes_012",
+    "highchol",
+    "smoker",
+    "stroke",
+    "heartdiseaseorattack",
+    "hvyalcoholconsump",
+    "anyhealthcare",
+    "sex",
+]
+
+ordinal_cols  = ["income"]
+
+
+predictor_cols = numeric_cols + categorical_cols + ordinal_cols
+
+
+
+model_df = df[predictor_cols + [target_col]].copy()
+model_df = model_df.dropna(subset=[target_col]) # drop rows where target is missing
+
+X = model_df[predictor_cols]
+y = model_df[target_col].astype(int) # convert target to integer
+
+print(f"Number of observations: {len(model_df):,}") # number of rows
+print(f"Number of predictors: {len(predictor_cols)}") # number of columns
+
+
+# Print the response distribution and baseline accuracy
+class_counts = y.value_counts().sort_index()
+class_proportions = y.value_counts(normalize=True).sort_index()
+
+print("\nResponse counts:")
+print(class_counts)
+
+print("\nResponse proportions:")
+print(class_proportions)
+
+majority_class = y.value_counts().idxmax()
+majority_baseline = y.value_counts(normalize=True).max()
+
+print(f"\nMost common response category: {majority_class}")
+print(
+    f"Majority-class baseline accuracy: "
+    f"{majority_baseline:.4f} "
+    f"({majority_baseline:.2%})"
+)
+
+
+
+# Numeric predictors.
+numeric_preprocessor = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler()),])
+
+# Categorical predictors
+categorical_preprocessor = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="most_frequent"))])
+
+# Ordinal preprosessor
+ordinal_preprocessor = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy = "most_frequent")), 
+    ("ordinal_encoder", OrdinalEncoder())])
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        ("numeric", numeric_preprocessor, numeric_cols),
+        ("categorical", categorical_preprocessor, categorical_cols),
+        ("ordinal", ordinal_preprocessor, ordinal_cols),
+    ]
+)
+
+# Build the KNN pipeline
+knn_pipeline = Pipeline(steps=[
+    ("preprocessor", preprocessor), ("knn", KNeighborsClassifier())])
+
+# Set up 5-fold stratified cross-validation
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+
+smallest_training_fold = (len(X) - int(len(X) / cv.get_n_splits()))
+
+
+maximum_k = min(300, smallest_training_fold) # 50 is too small my data the max is 500.
+
+if maximum_k < 1:
+    raise ValueError(
+        "There are not enough observations to run 5-fold "
+        "cross-validation."
+    )
+
+k_values = list(range(1, maximum_k + 1, 40))
+
+print(f"\nSearching k values from 1 through {maximum_k}.")
+print(
+    "Approximate number of observations in the smallest "
+    f"training fold: {smallest_training_fold:,}"
+)
+
+
+param_grid = {"knn__n_neighbors": k_values}
+
+grid_search = GridSearchCV(
+    estimator=knn_pipeline,
+    param_grid=param_grid,
+    scoring="accuracy",
+    cv=cv,
+    n_jobs=-1,
+    return_train_score=True,
+    verbose=2, # to see search progress
+)
+
+grid_search.fit(X, y)
+
+
+
+best_k = grid_search.best_params_["knn__n_neighbors"]
+best_cv_accuracy = grid_search.best_score_
+
+print("\n======== GRID SEARCH RESULTS ========")
+print(f"Best k: {best_k}")
+print(
+    f"Best mean cross-validation accuracy: "
+    f"{best_cv_accuracy:.4f} "
+    f"({best_cv_accuracy:.2%})"
+)
+
+improvement = best_cv_accuracy - majority_baseline
+
+print(
+    f"Accuracy improvement over majority baseline: "
+    f"{improvement:.4f} "
+    f"({improvement * 100:.2f} percentage points)"
+)
+
+
+cv_results = pd.DataFrame(grid_search.cv_results_)
+
+results_df = pd.DataFrame(
+    {
+        "k": cv_results["param_knn__n_neighbors"].astype(int),
+        "mean_cv_accuracy": cv_results["mean_test_score"],
+        "std_cv_accuracy": cv_results["std_test_score"],
+        "mean_training_accuracy": cv_results["mean_train_score"],
+    }
+).sort_values("k")
+
+print("\nTop 10 values of k:")
+print(
+    results_df
+    .sort_values("mean_cv_accuracy", ascending=False)
+    .head(10)
+    .to_string(index=False)
+)
+
+
+plt.figure(figsize=(10, 6))
+
+plt.plot(
+    results_df["k"],
+    results_df["mean_cv_accuracy"],
+    marker="o",
+    markersize=4,
+    linewidth=1.5,
+    label="Mean 5-fold CV accuracy",
+)
+
+# Add a horizontal majority-class reference line
+plt.axhline(
+    majority_baseline,
+    linestyle="--",
+    linewidth=1.5,
+    label=f"Majority baseline = {majority_baseline:.3f}",
+)
+
+# Identify the best k
+plt.scatter(
+    best_k,
+    best_cv_accuracy,
+    s=100,
+    zorder=3,
+    label=f"Best k = {best_k}",
+)
+
+plt.xlabel("Number of neighbors, k")
+plt.ylabel("Mean cross-validation accuracy")
+plt.title("KNN: Mean 5-Fold Cross-Validation Accuracy by k")
+plt.xticks(range(1, maximum_k + 1, 2))
+plt.grid(alpha=0.25)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+
+best_knn_model = grid_search.best_estimator_
+
+print("\nBest fitted pipeline:")
+print(best_knn_model)
